@@ -51,6 +51,7 @@ import { erc20Abi } from "../../abis/erc20.js";
 import { getEnv } from "../../core/envUtil.js";
 import { getDefaultReceiptTimeout } from "../../core/txConfig.js";
 import {
+  RevertedReceiptError,
   describeError,
   sleep,
   waitForReceiptAndInterpret,
@@ -1369,7 +1370,9 @@ export class AltanaWalletProvider extends WalletProvider {
   ): Promise<{ statusCode: number; transactionHash?: string }> {
     const network = this.#resolveNetwork(await loadAltanaSdk());
     if (!network.relayUrl) throw new Error("Altana network has no relay URL");
-    const transport = http(network.relayUrl, { retryCount: 0 })({});
+    const transport = http(network.relayUrl, { retryCount: 0, timeout: 5_000 })(
+      {},
+    );
     const observation = (await transport.request({
       method: "wallet_getCallsStatus",
       params: [callsId],
@@ -1716,11 +1719,21 @@ export class AltanaIntentExecutor implements IntentExecutor {
           : result.status === "PENDING"
             ? "pending"
             : "unverified";
+      let txHash: string | undefined = result.transactionHash;
+      // execute() omits receipts on failure. Code 300 is rejected before inclusion.
+      if (outcome === "failed" && !txHash && result.statusCode !== 300) {
+        try {
+          txHash = (await this.#provider.getCallsStatus(result.callsId))
+            .transactionHash;
+        } catch {
+          // A missing receipt must not replace the relay's original terminal result.
+        }
+      }
       throw new AltanaSubmitError(
         outcome,
         result.callsId,
         result.statusCode,
-        result.transactionHash,
+        txHash,
         `Altana relay returned ${result.status} for ${label} (callsId ${result.callsId})`,
       );
     }
@@ -1750,6 +1763,16 @@ export class AltanaIntentExecutor implements IntentExecutor {
       );
     } catch (cause) {
       if (!submit) throw cause;
+      if (cause instanceof RevertedReceiptError) {
+        throw new AltanaSubmitError(
+          "failed",
+          result.callsId,
+          result.statusCode,
+          cause.txHash,
+          cause.message,
+          cause,
+        );
+      }
       throw new AltanaSubmitError(
         cause instanceof TransactionPendingError ? "pending" : "unverified",
         result.callsId,

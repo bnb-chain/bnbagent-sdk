@@ -11,13 +11,7 @@ Altana support is currently available only in the TypeScript SDK.
 `@altananetwork/sdk` is an optional peer dependency. It is ESM-only and licensed GPL-3.0-or-later. The provider loads it only when an Altana operation runs.
 
 ```bash
-pnpm add @altananetwork/sdk
-```
-
-The supported and tested release is exactly `0.7.1`:
-
-```bash
-pnpm add @altananetwork/sdk@0.7.1
+pnpm add -E @altananetwork/sdk@0.9.0
 ```
 
 The repository pins that version in its lockfile, checks the mirrored vendor

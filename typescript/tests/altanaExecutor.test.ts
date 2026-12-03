@@ -325,6 +325,128 @@ describe("AltanaIntentExecutor — relay result interpretation", () => {
     },
   );
 
+  it("treats a reverted submit receipt as terminal even after relay preconfirmation", async () => {
+    const mock = mockPublicClient();
+    const receipt = mock.handlers.eth_getTransactionReceipt?.([]) as Record<
+      string,
+      unknown
+    >;
+    mock.handlers.eth_getTransactionReceipt = () => ({
+      ...receipt,
+      status: "0x0",
+    });
+    sdkMocks.executeMock.mockResolvedValueOnce({
+      callsId: CALLS_ID,
+      status: "CONFIRMED",
+      statusCode: 201,
+      transactionHash: FAKE_TX_HASH,
+    });
+    const { executor, provider } = makeExecutor(makeAdminProvider(), mock);
+    const lookup = vi.spyOn(provider, "getCallsStatus");
+    const error = await executor
+      .execute(setValueIntent({ name: "erc8183.submit" }))
+      .catch((cause: unknown) => cause);
+    expect(excErrorFields(error)).toMatchObject({
+      error_code: "altana_calls_failed",
+      retryable: false,
+      relay_status_code: 201,
+      tx_hash: FAKE_TX_HASH,
+      calls_id: CALLS_ID,
+    });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["receipt", "empty", "wrong id", "invalid hash", "timeout"] as const)(
+    "supplements a terminal submit with one read-only lookup: %s",
+    async (scenario) => {
+      sdkMocks.executeMock.mockResolvedValueOnce({
+        callsId: CALLS_ID,
+        status: "FAILED",
+        statusCode: 500,
+      });
+      const rpc = vi.fn(async (_url: unknown, init: RequestInit) => {
+        if (scenario === "timeout")
+          throw new DOMException("timeout", "TimeoutError");
+        const request = JSON.parse(String(init.body));
+        return Response.json({
+          jsonrpc: "2.0",
+          id: request.id,
+          result: {
+            id: scenario === "wrong id" ? "0x1234" : CALLS_ID,
+            status: 501,
+            receipts:
+              scenario === "empty"
+                ? []
+                : [
+                    {
+                      transactionHash:
+                        scenario === "invalid hash" ? "0x12" : FAKE_TX_HASH,
+                    },
+                  ],
+          },
+        });
+      });
+      vi.stubGlobal("fetch", rpc);
+      try {
+        const { executor, provider } = makeExecutor();
+        const lookup = vi.spyOn(provider, "getCallsStatus");
+        const error = await executor
+          .execute(setValueIntent({ name: "erc8183.submit" }))
+          .catch((cause: unknown) => cause);
+        const fields = excErrorFields(error);
+        expect(fields).toMatchObject({
+          error_code: "altana_calls_failed",
+          retryable: false,
+          calls_id: CALLS_ID,
+          relay_status_code: 500,
+        });
+        expect(fields.tx_hash).toBe(
+          scenario === "receipt" ? FAKE_TX_HASH : undefined,
+        );
+        expect(lookup.mock.calls).toEqual([[CALLS_ID]]);
+        expect(rpc).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(String(rpc.mock.calls[0]?.[1].body))).toMatchObject({
+          method: "wallet_getCallsStatus",
+          params: [CALLS_ID],
+        });
+        expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([
+    [300, undefined],
+    [500, FAKE_TX_HASH],
+  ] as const)(
+    "skips the status lookup for rejection %s with hash %s",
+    async (statusCode, hash) => {
+      sdkMocks.executeMock.mockResolvedValueOnce({
+        callsId: CALLS_ID,
+        status: "FAILED",
+        statusCode,
+        transactionHash: hash,
+      });
+      const { provider, executor } = makeExecutor();
+      const lookup = vi.spyOn(provider, "getCallsStatus");
+      const error = await executor
+        .execute(setValueIntent({ name: "erc8183.submit" }))
+        .catch((cause: unknown) => cause);
+      const fields = excErrorFields(error);
+      expect(fields).toMatchObject({
+        error_code: "altana_calls_failed",
+        retryable: false,
+        calls_id: CALLS_ID,
+        relay_status_code: statusCode,
+      });
+      expect(fields.tx_hash).toBe(hash);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("reads the original calls ID using only wallet_getCallsStatus", async () => {
     const rpc = vi.fn(async (_url: unknown, init: RequestInit) => {
       const request = JSON.parse(String(init.body));

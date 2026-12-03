@@ -22,19 +22,22 @@ async function checkConsumer() {
   ];
   const callsId = `0x${"ab".repeat(32)}`;
   const address = `0x${"11".repeat(20)}`;
+  const receiptHash = `0x${"ef".repeat(32)}`;
   const cases = [
     ["failed", 300, "altana_calls_failed"],
+    ["failed", 201, "altana_calls_failed", receiptHash],
+    ["failed", 500, "altana_calls_failed", receiptHash],
     ["pending", 100, "tx_pending"],
     ["unverified", 200, "tx_unverified"],
   ];
   for (const root of roots) {
     for (const ops of operations) {
-      for (const [outcome, statusCode, code] of cases) {
+      for (const [outcome, statusCode, code, txHash] of cases) {
         const error = new root.AltanaSubmitError(
           outcome,
           callsId,
           statusCode,
-          undefined,
+          txHash,
           "submit outcome",
         );
         const fields = ops.excErrorFields(error);
@@ -44,8 +47,9 @@ async function checkConsumer() {
             fields.retryable,
             fields.calls_id,
             fields.relay_status_code,
+            fields.tx_hash,
           ],
-          [code, false, callsId, statusCode],
+          [code, false, callsId, statusCode, txHash],
         );
         const job = await ops.ERC8183JobOps.create({
           walletProvider: { address },
@@ -68,6 +72,7 @@ async function checkConsumer() {
           assert.equal(returned.error_code, code);
           assert.equal(returned.calls_id, callsId);
           assert.equal(returned.relay_status_code, statusCode);
+          assert.equal(returned.tx_hash, txHash);
           assert.match(returned.deliverable, /^0x[0-9a-f]{64}$/);
           assert.equal(
             returned.deliverableUrl,
