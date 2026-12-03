@@ -13,7 +13,7 @@ import type { AltanaSdkModule } from "./types.js";
 /** The npm package the Altana provider binds to at runtime. */
 export const ALTANA_SDK_PACKAGE = "@altananetwork/sdk";
 /** Exact vendor release exercised by this repository's type and runtime tests. */
-export const ALTANA_SDK_TESTED_VERSION = "0.7.1";
+export const ALTANA_SDK_TESTED_VERSION = "0.9.0";
 
 /** Host-supplied loader for the optional ESM-only Altana SDK package. */
 export type AltanaSdkImporter = () => Promise<unknown>;

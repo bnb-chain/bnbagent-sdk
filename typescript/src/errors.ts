@@ -147,6 +147,46 @@ export class NegotiationError extends BNBAgentError {
   }
 }
 
+// ESM, CJS and subpath bundles can have distinct constructors in the same process.
+const ALTANA_SUBMIT_ERROR = Symbol.for("@bnbagent/sdk/AltanaSubmitError");
+
+/** An Altana submit bundle was accepted by the relay. Its identity survives receipt polling. */
+export class AltanaSubmitError extends BNBAgentError {
+  readonly [ALTANA_SUBMIT_ERROR] = true;
+
+  constructor(
+    public readonly outcome: "failed" | "pending" | "unverified",
+    public readonly callsId: string,
+    public readonly statusCode: number | undefined,
+    public readonly txHash: string | undefined,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message);
+    this.name = "AltanaSubmitError";
+    this.cause = cause;
+  }
+}
+
+export function isAltanaSubmitError(
+  value: unknown,
+): value is AltanaSubmitError {
+  if (!(value instanceof Error) || value.name !== "AltanaSubmitError")
+    return false;
+  const error = value as Partial<AltanaSubmitError>;
+  return (
+    error[ALTANA_SUBMIT_ERROR] === true &&
+    (error.outcome === "failed" ||
+      error.outcome === "pending" ||
+      error.outcome === "unverified") &&
+    typeof error.callsId === "string" &&
+    /^0x(?:[a-f0-9]{2})+$/i.test(error.callsId) &&
+    (error.statusCode === undefined ||
+      Number.isSafeInteger(error.statusCode)) &&
+    (error.txHash === undefined || /^0x[a-f0-9]{64}$/i.test(error.txHash))
+  );
+}
+
 /**
  * A transaction was submitted, or its broadcast result is uncertain, and no
  * receipt arrived within the timeout.

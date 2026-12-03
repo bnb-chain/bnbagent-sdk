@@ -45,6 +45,7 @@ export {
   JobError,
   JobPaymentTokenMismatchError,
   NegotiationError,
+  AltanaSubmitError,
   TransactionPendingError,
   RelaySubmissionUnverifiedError,
   RelayFallbackFailedError,

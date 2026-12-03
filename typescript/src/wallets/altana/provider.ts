@@ -56,6 +56,7 @@ import {
   waitForReceiptAndInterpret,
 } from "../../core/txSender.js";
 import type { QuoteSigner } from "../../erc8183/negotiation.js";
+import { AltanaSubmitError, TransactionPendingError } from "../../errors.js";
 import { listAssets } from "../../networks/assets.js";
 import {
   BROADCAST_SELF,
@@ -71,6 +72,7 @@ import {
 import { EVMWalletProvider } from "../evmWalletProvider.js";
 import {
   ERC8183_FUND,
+  ERC8183_SUBMIT,
   type ExecutionContext,
   type Intent,
   type IntentExecutor,
@@ -1361,6 +1363,35 @@ export class AltanaWalletProvider extends WalletProvider {
     }
   }
 
+  /** Read one accepted calls bundle; this method never re-submits it. */
+  async getCallsStatus(
+    callsId: string,
+  ): Promise<{ statusCode: number; transactionHash?: string }> {
+    const network = this.#resolveNetwork(await loadAltanaSdk());
+    if (!network.relayUrl) throw new Error("Altana network has no relay URL");
+    const transport = http(network.relayUrl, { retryCount: 0 })({});
+    const observation = (await transport.request({
+      method: "wallet_getCallsStatus",
+      params: [callsId],
+    })) as {
+      id?: string;
+      status?: number;
+      receipts?: Array<{ transactionHash?: string }>;
+    };
+    if (
+      observation?.id?.toLowerCase() !== callsId.toLowerCase() ||
+      !Number.isInteger(observation.status)
+    )
+      throw new Error("Invalid Altana calls status response");
+    const hash = observation.receipts?.[0]?.transactionHash;
+    return {
+      statusCode: observation.status as number,
+      ...(typeof hash === "string" && /^0x[0-9a-f]{64}$/i.test(hash)
+        ? { transactionHash: hash }
+        : {}),
+    };
+  }
+
   /** Read client on the network's public RPC (Permit2 scans). */
   async #readClient(): Promise<PublicClient> {
     const network = this.#resolveNetwork(await loadAltanaSdk());
@@ -1677,6 +1708,22 @@ export class AltanaIntentExecutor implements IntentExecutor {
     }
 
     const result = await this.#provider._relayExecute(calls, label);
+    const submit = intent.name === ERC8183_SUBMIT;
+    if (submit && (result.status !== "CONFIRMED" || !result.transactionHash)) {
+      const outcome =
+        result.status === "FAILED"
+          ? "failed"
+          : result.status === "PENDING"
+            ? "pending"
+            : "unverified";
+      throw new AltanaSubmitError(
+        outcome,
+        result.callsId,
+        result.statusCode,
+        result.transactionHash,
+        `Altana relay returned ${result.status} for ${label} (callsId ${result.callsId})`,
+      );
+    }
     if (result.status === "FAILED") {
       throw new Error(
         `Altana relay reported FAILED for ${label} (callsId ${result.callsId})`,
@@ -1693,12 +1740,31 @@ export class AltanaIntentExecutor implements IntentExecutor {
 
     const timeoutSeconds =
       this.#context.receiptTimeout ?? getDefaultReceiptTimeout();
-    const txResult = await waitForReceiptAndInterpret(
-      this.#context.client,
-      result.transactionHash,
-      timeoutSeconds,
-      { requireTransactionSeen: true },
-    );
-    return { ...txResult, callsId: result.callsId };
+    let txResult: TxResult;
+    try {
+      txResult = await waitForReceiptAndInterpret(
+        this.#context.client,
+        result.transactionHash,
+        timeoutSeconds,
+        { requireTransactionSeen: true },
+      );
+    } catch (cause) {
+      if (!submit) throw cause;
+      throw new AltanaSubmitError(
+        cause instanceof TransactionPendingError ? "pending" : "unverified",
+        result.callsId,
+        result.statusCode,
+        result.transactionHash,
+        `Altana submit ${result.callsId} requires receipt reconciliation`,
+        cause,
+      );
+    }
+    return {
+      ...txResult,
+      callsId: result.callsId,
+      ...(result.statusCode !== undefined
+        ? { statusCode: result.statusCode }
+        : {}),
+    };
   }
 }

@@ -55,6 +55,32 @@ function makeSession(): AltanaSession {
 }
 
 describe("serializeSession / deserializeSession", () => {
+  it("restores the 0.7.1 v1 envelope with the original signer and exact grant", async () => {
+    const original = makeSession();
+    const legacy = JSON.stringify({
+      version: 1,
+      walletAddress: WALLET,
+      publicKey: original.publicKey,
+      expiry: EXPIRY,
+      permissions: {
+        calls: [{ to: TOKEN }],
+        spend: [
+          {
+            limit: { $bigint: "1000000000000000000" },
+            period: "day",
+            token: TOKEN,
+          },
+          { limit: { $bigint: "10000000000000000" }, period: "day" },
+        ],
+      },
+      signer: { type: "privateKey", privateKey: SESSION_PK },
+    });
+    const restored = await deserializeSession(legacy);
+    expect(restored.permissions).toEqual(original.permissions);
+    expect(serializeSession(restored)).toBe(legacy);
+    expect(restored.signer.publicKey).toBe(original.publicKey);
+  });
+
   it("round-trips a session: bigint limits restored, fields verbatim, signer usable", async () => {
     const original = makeSession();
     const restored = await deserializeSession(serializeSession(original));

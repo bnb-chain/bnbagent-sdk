@@ -10,7 +10,7 @@
  * assignability against the real package (a devDependency) so any drift
  * fails `pnpm typecheck` instead of surfacing at runtime.
  *
- * Mirrored and compatibility-checked against `@altananetwork/sdk@0.7.1`
+ * Mirrored and compatibility-checked against `@altananetwork/sdk@0.9.0`
  * `dist/*.d.ts` (config, client,
  * balances, registerSessionKey, internal/{signer,sessions,types,relay}).
  * Historically versioned surfaces remain segregated into their own
@@ -21,7 +21,7 @@
 import type { Chain } from "viem";
 
 /** Discriminator for the curve/ceremony backing an {@link AltanaSigner}. */
-export type AltanaSignerType = "privateKey" | "injected" | "passkey";
+export type AltanaSignerType = "privateKey" | "passkey";
 
 /**
  * The signer every Altana SDK function accepts: an address, a public key,
@@ -144,6 +144,7 @@ export interface AltanaExecuteResult {
   callsId: `0x${string}`;
   transactionHash?: `0x${string}`;
   status: "PENDING" | "CONFIRMED" | "FAILED";
+  statusCode?: number;
 }
 
 // ── Internal SDK-module shapes (deliberately NOT exported from the barrel) ──

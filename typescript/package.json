@@ -1,6 +1,6 @@
 {
   "name": "@bnbagent/sdk",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "TypeScript SDK for building on-chain AI agents on BNB Chain (ERC-8004 identity, ERC-8183 agentic commerce, x402 payments).",
   "license": "MIT",
   "repository": {
@@ -73,10 +73,11 @@
     "codegen": "node scripts/abi-codegen.mjs",
     "build": "tsup",
     "test": "vitest run",
+    "test:packed-altana": "node scripts/verify-altana-entrypoints.mjs",
     "lint": "biome check src tests",
     "typecheck": "tsc --noEmit",
     "typecheck:examples": "tsc --noEmit -p examples",
-    "check": "pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run build",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run build && pnpm run test:packed-altana",
     "example:x402": "tsx examples/x402/buyerDemo.ts",
     "example:security": "tsx examples/security/e2e.ts",
     "example:agent-server": "tsx examples/agent-server/src/service.ts",
@@ -93,7 +94,7 @@
     "viem": "^2.24.2"
   },
   "devDependencies": {
-    "@altananetwork/sdk": "0.7.1",
+    "@altananetwork/sdk": "0.9.0",
     "@biomejs/biome": "^1.8.0",
     "@turnkey/sdk-server": "8.1.0",
     "@turnkey/viem": "0.14.34",
@@ -104,7 +105,7 @@
     "vitest": "^2.0.0"
   },
   "peerDependencies": {
-    "@altananetwork/sdk": "0.7.1",
+    "@altananetwork/sdk": "0.9.0",
     "@turnkey/sdk-server": ">=7.0.0 <9.0.0",
     "@turnkey/viem": ">=0.14.32 <0.15.0"
   },

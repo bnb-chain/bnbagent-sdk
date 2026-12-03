@@ -35,6 +35,7 @@ import {
   RelaySubmissionUnverifiedError,
   RpcRangeLimitError,
   TransactionPendingError,
+  isAltanaSubmitError,
 } from "../errors.js";
 import {
   type AssetId,
@@ -195,6 +196,7 @@ export const ERR_PAYLOAD_TOO_LARGE = "payload_too_large"; // response/metadata s
 export const ERR_METADATA_INVALID = "metadata_invalid"; // metadata not JSON-serializable (e.g. a bigint) — permanent
 export const ERR_INTERNAL = "internal_error"; // unexpected failure (retryable)
 export const ERR_CHAIN_UNAVAILABLE = "chain_unavailable"; // transient chain/RPC trouble (retryable)
+export const ERR_ALTANA_CALLS_FAILED = "altana_calls_failed"; // terminal relay result for the submitted calls bundle
 export const ERR_TX_PENDING = "tx_pending"; // tx broadcast but unconfirmed (NOT retryable)
 export const ERR_TX_UNVERIFIED = "tx_unverified"; // relay hash not observed (NOT blindly retryable)
 export const ERR_RELAY_REJECTED = "relay_rejected"; // relay refused the submission (retryable only when definite)
@@ -220,6 +222,23 @@ function untrustedRouting(error: string): OpResult {
  * Both carry `tx_hash` for explicit reconciliation.
  */
 export function excErrorFields(exc: unknown): Record<string, unknown> {
+  if (isAltanaSubmitError(exc)) {
+    return {
+      error: exc.message,
+      error_code:
+        exc.outcome === "failed"
+          ? ERR_ALTANA_CALLS_FAILED
+          : exc.outcome === "pending"
+            ? ERR_TX_PENDING
+            : ERR_TX_UNVERIFIED,
+      retryable: false,
+      calls_id: exc.callsId,
+      ...(exc.statusCode !== undefined
+        ? { relay_status_code: exc.statusCode }
+        : {}),
+      ...(exc.txHash ? { tx_hash: exc.txHash } : {}),
+    };
+  }
   if (exc instanceof TransactionPendingError) {
     return {
       error: exc.message,
@@ -666,15 +685,30 @@ export class ERC8183JobOps {
       }
 
       const publicUrl = this.publicDeliverableUrl(jobId, storageUrl);
-      const result = await client.submit(BigInt(jobId), deliverable, {
-        deliverable_url: publicUrl,
-      });
+      let result: Awaited<ReturnType<ERC8183Client["submit"]>>;
+      try {
+        result = await client.submit(BigInt(jobId), deliverable, {
+          deliverable_url: publicUrl,
+        });
+      } catch (error) {
+        if (!isAltanaSubmitError(error)) throw error;
+        return {
+          success: false,
+          ...excErrorFields(error),
+          deliverable,
+          deliverableUrl: publicUrl,
+        };
+      }
       console.info(
         `[ERC8183JobOps] submit(${jobId}) tx: ${result.transactionHash}`,
       );
       return {
         success: true,
         txHash: result.transactionHash,
+        ...(result.callsId ? { calls_id: result.callsId } : {}),
+        ...(typeof result.statusCode === "number"
+          ? { relay_status_code: result.statusCode }
+          : {}),
         deliverableUrl: publicUrl,
         deliverable,
       };
