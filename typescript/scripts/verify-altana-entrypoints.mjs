@@ -82,6 +82,17 @@ async function checkConsumer() {
           ops.ERC8183Client.create = create;
         }
       }
+      for (const [id, outcome, expectedCode] of [
+        [callsId, "failed", "altana_calls_failed"],
+        [undefined, "unverified", "tx_unverified"],
+      ]) {
+        const error = new root.AltanaSubmitError(outcome, id, undefined, "invalid optional hash", "test");
+        const fields = ops.excErrorFields(error);
+        assert.equal(fields.retryable, false);
+        assert.equal(fields.error_code, expectedCode);
+        assert.equal(fields.calls_id, id);
+        assert.equal(fields.tx_hash, undefined);
+      }
       const malformed = Object.assign(new Error("malformed"), {
         name: "AltanaSubmitError",
         outcome: "failed",

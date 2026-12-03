@@ -14,6 +14,40 @@ import { NetworkError } from "../errors.js";
 const TRANSIENT_REASON =
   /\b429\b|too many requests|rate limit|limit exceeded|timeout|timed out|connection|network|\brpc\b|header not found|missing trie node/iu;
 
+/** Transport diagnostics safe to expose without serializing RPC messages or request bodies. */
+export function rpcFailureCodes(error: unknown): {
+  code?: number;
+  status?: number;
+} {
+  const codes: { code?: number; status?: number } = {};
+  const seen = new Set<object>();
+  let current = error;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const { code, status, cause } = current as {
+      code?: unknown;
+      status?: unknown;
+      cause?: unknown;
+    };
+    if (
+      codes.code === undefined &&
+      typeof code === "number" &&
+      Number.isSafeInteger(code)
+    )
+      codes.code = code;
+    if (
+      codes.status === undefined &&
+      typeof status === "number" &&
+      Number.isInteger(status) &&
+      status >= 100 &&
+      status <= 599
+    )
+      codes.status = status;
+    current = cause;
+  }
+  return codes;
+}
+
 /**
  * Whether `error` is a revert (or a call that returned no data) anywhere in
  * its `.cause` chain: deterministic for the same chain state, so a retry

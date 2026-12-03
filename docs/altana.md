@@ -105,6 +105,8 @@ await admin.setErc8183Allowance(paymentToken, commerceAddress, sessionTokenCap);
 
 `erc8183.fund` checks that allowance and relays only the Commerce `fund` call. Zero the allowance from the admin provider when revoking the session.
 
+If `submitResult()` returns `tx_unverified` with `retryable: false`, keep the job on hold and check its on-chain status before taking further action. A lost relay acknowledgement can leave both `calls_id` and `tx_hash` absent even though the signed submission reached the relay. When `calls_id` is present, `provider.getCallsStatus(calls_id)` can also check the original bundle.
+
 ## ERC-8183 quote signing
 
 Session mode can sign negotiation quotes with `sessionQuoteSigner()`. The method returns an ERC-1271 signature envelope for the Altana wallet without exposing the admin key or generic message signing to the agent.

@@ -1047,6 +1047,33 @@ describe("ERC8183JobOps.submitResult", () => {
     unsetEnv("ERC8183_MAX_METADATA_BYTES");
   });
 
+  it("keeps the request and nested transport details out of submit logs and errors", async () => {
+    const ops = await makeOps({ agentUrl: "https://seller.example" });
+    const client = injectClient(ops);
+    client.getJob.mockResolvedValue(makeJob());
+    const marker = "private-test-marker";
+    client.submit.mockRejectedValue(
+      Object.assign(
+        new Error(`Request body: ${marker}`, {
+          cause: Object.assign(new Error(marker), { code: -32001 }),
+        }),
+        { status: 503 },
+      ),
+    );
+    const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await ops.submitResult(1, "content");
+      expect(result).toMatchObject({
+        success: false,
+        http_status: 503,
+        rpc_error_code: -32001,
+      });
+      expect(JSON.stringify(result)).not.toContain(marker);
+      expect(JSON.stringify(logs.mock.calls)).not.toContain(marker);
+    } finally {
+      logs.mockRestore();
+    }
+  });
   it("uploads and returns the deliverable on success", async () => {
     const storage = new LocalStorageProvider(tmpDir);
     const ops = await makeOps({

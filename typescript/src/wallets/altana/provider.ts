@@ -41,6 +41,7 @@ import { readFileSync, statSync } from "node:fs";
 import type { Abi, PublicClient } from "viem";
 import {
   http,
+  RpcRequestError,
   createPublicClient,
   encodeFunctionData,
   hashMessage,
@@ -49,6 +50,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { erc20Abi } from "../../abis/erc20.js";
 import { getEnv } from "../../core/envUtil.js";
+import { rpcFailureCodes } from "../../core/rpcError.js";
 import { getDefaultReceiptTimeout } from "../../core/txConfig.js";
 import {
   RevertedReceiptError,
@@ -135,8 +137,32 @@ export const ALTANA_NONCE_RETRY_TRIES = 4;
 /** Delay between relay nonce-race retries (the relay view catches up in seconds). */
 export const ALTANA_NONCE_RETRY_DELAY_MS = 5_000;
 
-/** The relay's nonce-race error shape (`InvalidNonce`, wrapped variously). */
-const NONCE_ERROR_PATTERN = /InvalidNonce|nonce/i;
+/** Only the read-only prepare step can safely be repeated after a nonce rejection. */
+function prepareRejection(error: unknown): RpcRequestError | undefined {
+  let cause = error;
+  const seen = new Set<Error>();
+  while (cause instanceof Error && !seen.has(cause)) {
+    seen.add(cause);
+    if (cause instanceof RpcRequestError) {
+      // viem keeps the locally serialized RPC request in metaMessages. Its
+      // combined message also contains parameters of already-signed requests.
+      const prefix = "Request body: ";
+      const body = cause.metaMessages?.at(-1);
+      if (!body?.startsWith(prefix)) return;
+      try {
+        if (
+          JSON.parse(body.slice(prefix.length))?.method ===
+          "wallet_prepareCalls"
+        )
+          return cause;
+      } catch {
+        // Unrecognized transport metadata cannot establish that signing never started.
+      }
+      return;
+    }
+    cause = cause.cause;
+  }
+}
 
 /**
  * Any Unix-seconds value at or above this (~year 5138) is a milliseconds
@@ -1078,21 +1104,26 @@ export class AltanaWalletProvider extends WalletProvider {
     calls: readonly AltanaCall[],
     label: string,
     feeToken?: `0x${string}`,
+    isJobSubmit = false,
   ): Promise<AltanaExecuteResult> {
     const sdkClient = await this.#sdkClient();
     const fee = feeToken ? { feeToken } : {};
     if (this.#session) {
       const session = this.#session;
       return this.#enqueue(() =>
-        this.#withNonceRetry(label, () =>
-          sdkClient.execute({ session, calls, ...fee }),
+        this.#withNonceRetry(
+          label,
+          () => sdkClient.execute({ session, calls, ...fee }),
+          isJobSubmit,
         ),
       );
     }
     const { wallet, signer } = await this.#adminWalletAndSigner();
     return this.#enqueue(() =>
-      this.#withNonceRetry(label, () =>
-        sdkClient.execute({ wallet, signer, calls, ...fee }),
+      this.#withNonceRetry(
+        label,
+        () => sdkClient.execute({ wallet, signer, calls, ...fee }),
+        isJobSubmit,
       ),
     );
   }
@@ -1591,16 +1622,37 @@ export class AltanaWalletProvider extends WalletProvider {
   }
 
   /** Retry `fn` on relay nonce races (see the queue comment); rethrow the rest. */
-  async #withNonceRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  async #withNonceRetry<T>(
+    label: string,
+    fn: () => Promise<T>,
+    isJobSubmit = false,
+  ): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
         return await fn();
       } catch (error) {
-        const message = describeError(error);
+        const prepare = prepareRejection(error);
+        if (!prepare && isJobSubmit) {
+          // execute() combines prepare, signing and send. A lost response can
+          // leave a live submission with no known calls ID.
+          throw new AltanaSubmitError(
+            "unverified",
+            undefined,
+            undefined,
+            undefined,
+            "Altana submit acknowledgement unavailable; reconcile the job before retrying",
+            rpcFailureCodes(error),
+          );
+        }
         if (
-          attempt >= this.#nonceRetryTries ||
-          !NONCE_ERROR_PATTERN.test(message)
+          !prepare ||
+          !/\bInvalidNonce\b/i.test(prepare.details ?? "") ||
+          attempt >= this.#nonceRetryTries
         ) {
+          if (isJobSubmit)
+            throw new Error("Altana relay rejected preparation", {
+              cause: rpcFailureCodes(error),
+            });
           throw error;
         }
         console.warn(
@@ -1710,16 +1762,26 @@ export class AltanaIntentExecutor implements IntentExecutor {
       }
     }
 
-    const result = await this.#provider._relayExecute(calls, label);
     const submit = intent.name === ERC8183_SUBMIT;
-    if (submit && (result.status !== "CONFIRMED" || !result.transactionHash)) {
+    const result = await this.#provider._relayExecute(
+      calls,
+      label,
+      undefined,
+      submit,
+    );
+    const hasSubmitHash =
+      typeof result.transactionHash === "string" &&
+      /^0x[0-9a-f]{64}$/i.test(result.transactionHash);
+    if (submit && (result.status !== "CONFIRMED" || !hasSubmitHash)) {
       const outcome =
         result.status === "FAILED"
           ? "failed"
           : result.status === "PENDING"
             ? "pending"
             : "unverified";
-      let txHash: string | undefined = result.transactionHash;
+      let txHash: string | undefined = hasSubmitHash
+        ? result.transactionHash
+        : undefined;
       // execute() omits receipts on failure. Code 300 is rejected before inclusion.
       if (outcome === "failed" && !txHash && result.statusCode !== 300) {
         try {
@@ -1734,7 +1796,7 @@ export class AltanaIntentExecutor implements IntentExecutor {
         result.callsId,
         result.statusCode,
         txHash,
-        `Altana relay returned ${result.status} for ${label} (callsId ${result.callsId})`,
+        `Altana submit outcome: ${outcome}`,
       );
     }
     if (result.status === "FAILED") {
