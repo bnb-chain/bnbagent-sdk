@@ -313,12 +313,20 @@ export async function waitForReceipt(
   });
 }
 
+/** Internal signal carrying the definitive receipt when a mined transaction reverted. */
+export class RevertedReceiptError extends Error {
+  constructor(readonly txHash: `0x${string}`) {
+    super(`Transaction reverted on-chain: ${txHash}`);
+    this.name = "RevertedReceiptError";
+  }
+}
+
 /**
  * Wait for `hash`'s receipt and translate the outcome into the shared
  * write-path result contract: a timeout becomes {@link TransactionPendingError}
  * unless `requireTransactionSeen` was requested and the chain RPC never saw
  * the hash, in which case it becomes {@link RelaySubmissionUnverifiedError}.
- * A reverted receipt becomes a plain `Error`, and a successful receipt becomes
+ * A reverted receipt becomes a `RevertedReceiptError`, and a successful receipt becomes
  * a {@link TxResult}.
  *
  * With `requireTransactionSeen`, an unseen hash fails fast after
@@ -357,9 +365,7 @@ export async function waitForReceiptAndInterpret(
   }
 
   if (receipt.status === "reverted") {
-    throw new Error(
-      `Transaction reverted on-chain: ${receipt.transactionHash}`,
-    );
+    throw new RevertedReceiptError(receipt.transactionHash);
   }
 
   return {

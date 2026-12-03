@@ -13,6 +13,8 @@
 
 import {
   type Hex,
+  RpcRequestError,
+  TimeoutError,
   encodeFunctionData,
   encodeFunctionResult,
   getAddress,
@@ -22,6 +24,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agenticCommerceAbi } from "../src/abis/agenticCommerce.js";
 import { erc20Abi } from "../src/abis/erc20.js";
+import { excErrorFields } from "../src/erc8183/jobOps.js";
 import {
   RelaySubmissionUnverifiedError,
   TransactionPendingError,
@@ -74,7 +77,7 @@ vi.mock("@altananetwork/sdk", async () => {
     signerFromPrivateKey: sdkMocks.signerFromPrivateKeyMock,
     createPrivateKeySigner: () =>
       sdkMocks.signerFromPrivateKeyMock(`0x${"77".repeat(32)}`),
-    BNB: { chainId: 56 },
+    BNB: { chainId: 56, relayUrl: "https://relay.example.test" },
   };
 });
 
@@ -298,6 +301,181 @@ describe("AltanaIntentExecutor — relay result interpretation", () => {
     );
   });
 
+  it.each([
+    ["FAILED", 300, "altana_calls_failed"],
+    ["PENDING", 100, "tx_pending"],
+    ["CONFIRMED", 200, "tx_unverified"],
+  ] as const)(
+    "keeps the %s submit bundle for reconciliation",
+    async (status, statusCode, errorCode) => {
+      sdkMocks.executeMock.mockResolvedValueOnce({
+        callsId: CALLS_ID,
+        status,
+        statusCode,
+      });
+      const { executor } = makeExecutor();
+      const error = await executor
+        .execute(setValueIntent({ name: "erc8183.submit" }))
+        .catch((caught: unknown) => caught);
+      expect(excErrorFields(error)).toMatchObject({
+        error_code: errorCode,
+        retryable: false,
+        calls_id: CALLS_ID,
+        relay_status_code: statusCode,
+      });
+      expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("treats a reverted submit receipt as terminal even after relay preconfirmation", async () => {
+    const mock = mockPublicClient();
+    const receipt = mock.handlers.eth_getTransactionReceipt?.([]) as Record<
+      string,
+      unknown
+    >;
+    mock.handlers.eth_getTransactionReceipt = () => ({
+      ...receipt,
+      status: "0x0",
+    });
+    sdkMocks.executeMock.mockResolvedValueOnce({
+      callsId: CALLS_ID,
+      status: "CONFIRMED",
+      statusCode: 201,
+      transactionHash: FAKE_TX_HASH,
+    });
+    const { executor, provider } = makeExecutor(makeAdminProvider(), mock);
+    const lookup = vi.spyOn(provider, "getCallsStatus");
+    const error = await executor
+      .execute(setValueIntent({ name: "erc8183.submit" }))
+      .catch((cause: unknown) => cause);
+    expect(excErrorFields(error)).toMatchObject({
+      error_code: "altana_calls_failed",
+      retryable: false,
+      relay_status_code: 201,
+      tx_hash: FAKE_TX_HASH,
+      calls_id: CALLS_ID,
+    });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["receipt", "empty", "wrong id", "invalid hash", "timeout"] as const)(
+    "supplements a terminal submit with one read-only lookup: %s",
+    async (scenario) => {
+      sdkMocks.executeMock.mockResolvedValueOnce({
+        callsId: CALLS_ID,
+        status: "FAILED",
+        statusCode: 500,
+      });
+      const rpc = vi.fn(async (_url: unknown, init: RequestInit) => {
+        if (scenario === "timeout")
+          throw new DOMException("timeout", "TimeoutError");
+        const request = JSON.parse(String(init.body));
+        return Response.json({
+          jsonrpc: "2.0",
+          id: request.id,
+          result: {
+            id: scenario === "wrong id" ? "0x1234" : CALLS_ID,
+            status: 501,
+            receipts:
+              scenario === "empty"
+                ? []
+                : [
+                    {
+                      transactionHash:
+                        scenario === "invalid hash" ? "0x12" : FAKE_TX_HASH,
+                    },
+                  ],
+          },
+        });
+      });
+      vi.stubGlobal("fetch", rpc);
+      try {
+        const { executor, provider } = makeExecutor();
+        const lookup = vi.spyOn(provider, "getCallsStatus");
+        const error = await executor
+          .execute(setValueIntent({ name: "erc8183.submit" }))
+          .catch((cause: unknown) => cause);
+        const fields = excErrorFields(error);
+        expect(fields).toMatchObject({
+          error_code: "altana_calls_failed",
+          retryable: false,
+          calls_id: CALLS_ID,
+          relay_status_code: 500,
+        });
+        expect(fields.tx_hash).toBe(
+          scenario === "receipt" ? FAKE_TX_HASH : undefined,
+        );
+        expect(lookup.mock.calls).toEqual([[CALLS_ID]]);
+        expect(rpc).toHaveBeenCalledTimes(1);
+        expect(JSON.parse(String(rpc.mock.calls[0]?.[1].body))).toMatchObject({
+          method: "wallet_getCallsStatus",
+          params: [CALLS_ID],
+        });
+        expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
+  it.each([
+    [300, undefined],
+    [500, FAKE_TX_HASH],
+  ] as const)(
+    "skips the status lookup for rejection %s with hash %s",
+    async (statusCode, hash) => {
+      sdkMocks.executeMock.mockResolvedValueOnce({
+        callsId: CALLS_ID,
+        status: "FAILED",
+        statusCode,
+        transactionHash: hash,
+      });
+      const { provider, executor } = makeExecutor();
+      const lookup = vi.spyOn(provider, "getCallsStatus");
+      const error = await executor
+        .execute(setValueIntent({ name: "erc8183.submit" }))
+        .catch((cause: unknown) => cause);
+      const fields = excErrorFields(error);
+      expect(fields).toMatchObject({
+        error_code: "altana_calls_failed",
+        retryable: false,
+        calls_id: CALLS_ID,
+        relay_status_code: statusCode,
+      });
+      expect(fields.tx_hash).toBe(hash);
+      expect(lookup).not.toHaveBeenCalled();
+      expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reads the original calls ID using only wallet_getCallsStatus", async () => {
+    const rpc = vi.fn(async (_url: unknown, init: RequestInit) => {
+      const request = JSON.parse(String(init.body));
+      expect(request.method).toBe("wallet_getCallsStatus");
+      expect(request.params).toEqual([CALLS_ID]);
+      return Response.json({
+        jsonrpc: "2.0",
+        id: request.id,
+        result: {
+          id: CALLS_ID,
+          status: 200,
+          receipts: [{ transactionHash: FAKE_TX_HASH }],
+        },
+      });
+    });
+    vi.stubGlobal("fetch", rpc);
+    try {
+      const { provider } = makeExecutor();
+      await expect(provider.getCallsStatus(CALLS_ID)).resolves.toEqual({
+        statusCode: 200,
+        transactionHash: FAKE_TX_HASH,
+      });
+      expect(sdkMocks.executeMock).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("throws on relay FAILED, naming the callsId", async () => {
     sdkMocks.executeMock.mockResolvedValueOnce({
       callsId: CALLS_ID,
@@ -363,12 +541,79 @@ describe("AltanaIntentExecutor — relay result interpretation", () => {
 describe("AltanaIntentExecutor — nonce races and dispatch", () => {
   it("retries on InvalidNonce and succeeds (relay view catches up)", async () => {
     sdkMocks.executeMock.mockRejectedValueOnce(
-      new Error("relay error: InvalidNonce"),
+      new RpcRequestError({
+        url: "https://relay.example.test",
+        body: { method: "wallet_prepareCalls", params: [] },
+        error: { code: -32000, message: "InvalidNonce" },
+      }),
     );
     const { executor } = makeExecutor();
-    const result = await executor.execute(setValueIntent());
+    const result = await executor.execute(
+      setValueIntent({ name: "erc8183.submit" }),
+    );
     expect(result.status).toBe(1);
     expect(sdkMocks.executeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["timeout", "send rejection"] as const)(
+    "holds a signed submit on %s without signing or sending it again",
+    async (scenario) => {
+      const marker = "private-test-marker";
+      const url = "https://relay.example.test";
+      const sign = vi.fn(() => marker);
+      const send = vi.fn(async (signature: string) => {
+        const body = {
+          method: "wallet_sendPreparedCalls",
+          params: [{ nonce: "1", signature }],
+        };
+        if (scenario === "timeout") throw new TimeoutError({ url, body });
+        throw new RpcRequestError({
+          url,
+          body,
+          error: { code: -32000, message: "InvalidNonce" },
+        });
+      });
+      sdkMocks.executeMock.mockImplementationOnce(() => send(sign()));
+      const { executor } = makeExecutor();
+      const error = await executor
+        .execute(setValueIntent({ name: "erc8183.submit" }))
+        .catch((e: unknown) => e);
+      const fields = excErrorFields(error);
+      expect(fields).toMatchObject({
+        error_code: "tx_unverified",
+        retryable: false,
+      });
+      if (scenario === "send rejection")
+        expect(fields.rpc_error_code).toBe(-32000);
+      expect(fields).not.toHaveProperty("calls_id");
+      expect(JSON.stringify(fields)).not.toContain(marker);
+      expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
+      expect(sign).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("holds a submit with a valid calls ID and malformed optional hash", async () => {
+    sdkMocks.executeMock.mockResolvedValueOnce({
+      callsId: CALLS_ID,
+      status: "FAILED",
+      statusCode: 500,
+      transactionHash: "0x123",
+    });
+    const provider = makeAdminProvider();
+    vi.spyOn(provider, "getCallsStatus").mockResolvedValue({ statusCode: 500 });
+    const { executor } = makeExecutor(provider);
+    const err = await executor
+      .execute(setValueIntent({ name: "erc8183.submit" }))
+      .catch((e: unknown) => e);
+    const fields = excErrorFields(err);
+    expect(fields).toMatchObject({
+      error_code: "altana_calls_failed",
+      retryable: false,
+      calls_id: CALLS_ID,
+    });
+    expect(fields).not.toHaveProperty("tx_hash");
+    expect(sdkMocks.executeMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry non-nonce relay errors", async () => {

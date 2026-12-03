@@ -147,6 +147,36 @@ export class NegotiationError extends BNBAgentError {
   }
 }
 
+// ESM, CJS and subpath bundles can have distinct constructors in the same process.
+const ALTANA_SUBMIT_ERROR = Symbol.for("@bnbagent/sdk/AltanaSubmitError");
+
+/** An Altana submit may have reached the relay even if its acknowledgement was lost. */
+export class AltanaSubmitError extends BNBAgentError {
+  readonly [ALTANA_SUBMIT_ERROR] = true;
+
+  constructor(
+    public readonly outcome: "failed" | "pending" | "unverified",
+    public readonly callsId: string | undefined,
+    public readonly statusCode: number | undefined,
+    public readonly txHash: string | undefined,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message);
+    this.name = "AltanaSubmitError";
+    this.cause = cause;
+  }
+}
+
+/** Identify the submission boundary even when optional relay metadata is unusable. */
+export function isAltanaSubmitError(
+  value: unknown,
+): value is AltanaSubmitError {
+  if (!(value instanceof Error) || value.name !== "AltanaSubmitError")
+    return false;
+  return (value as Partial<AltanaSubmitError>)[ALTANA_SUBMIT_ERROR] === true;
+}
+
 /**
  * A transaction was submitted, or its broadcast result is uncertain, and no
  * receipt arrived within the timeout.

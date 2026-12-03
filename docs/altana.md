@@ -11,13 +11,7 @@ Altana support is currently available only in the TypeScript SDK.
 `@altananetwork/sdk` is an optional peer dependency. It is ESM-only and licensed GPL-3.0-or-later. The provider loads it only when an Altana operation runs.
 
 ```bash
-pnpm add @altananetwork/sdk
-```
-
-The supported and tested release is exactly `0.7.1`:
-
-```bash
-pnpm add @altananetwork/sdk@0.7.1
+pnpm add -E @altananetwork/sdk@0.9.0
 ```
 
 The repository pins that version in its lockfile, checks the mirrored vendor
@@ -110,6 +104,8 @@ await admin.setErc8183Allowance(paymentToken, commerceAddress, sessionTokenCap);
 ```
 
 `erc8183.fund` checks that allowance and relays only the Commerce `fund` call. Zero the allowance from the admin provider when revoking the session.
+
+If `submitResult()` returns `tx_unverified` with `retryable: false`, keep the job on hold and check its on-chain status before taking further action. A lost relay acknowledgement can leave both `calls_id` and `tx_hash` absent even though the signed submission reached the relay. When `calls_id` is present, `provider.getCallsStatus(calls_id)` can also check the original bundle.
 
 ## ERC-8183 quote signing
 

@@ -990,7 +990,7 @@ describe("altana sdk loader", () => {
         BNB: { chainId: 56 },
       }));
       await expect(loader.loadAltanaSdk()).rejects.toThrow(
-        /Incompatible @altananetwork\/sdk runtime.*createClient.*@altananetwork\/sdk@0\.7\.1/,
+        /Incompatible @altananetwork\/sdk runtime.*createClient.*@altananetwork\/sdk@0\.9\.0/,
       );
     } finally {
       loader.setAltanaSdkImporter(null);

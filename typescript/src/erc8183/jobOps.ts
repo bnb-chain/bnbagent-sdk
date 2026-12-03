@@ -28,13 +28,18 @@ import { getAddress } from "viem";
 import type { NetworkConfig } from "../config.js";
 import { canonicalJson } from "../core/canonicalJson.js";
 import { getEnv } from "../core/envUtil.js";
-import { isRevertError, isTransientRpcError } from "../core/rpcError.js";
+import {
+  isRevertError,
+  isTransientRpcError,
+  rpcFailureCodes,
+} from "../core/rpcError.js";
 import { describeError } from "../core/txSender.js";
 import {
   RelayRejectedError,
   RelaySubmissionUnverifiedError,
   RpcRangeLimitError,
   TransactionPendingError,
+  isAltanaSubmitError,
 } from "../errors.js";
 import {
   type AssetId,
@@ -102,37 +107,6 @@ function plainMessage(exc: unknown): string {
   return exc instanceof Error ? exc.message : String(exc);
 }
 
-/**
- * Depth-first walk of `exc` and its `.cause` chain (cycle-guarded, mirroring
- * `isOpaqueRevert` in `txSender.ts`) looking for the first numeric `.code`
- * property.
- *
- * Covers two shapes that both occur in production:
- *  - a raw RPC-shaped payload thrown directly, `{ code, message }`
- *    (e.g. web3.py-style `ValueError`s ported as plain objects); and
- *  - a viem `Error` subclass with `.code` set on the instance itself, or
- *    nested several `.cause` levels deep — viem wraps RPC failures as
- *    `ContractFunctionExecutionError -> ... -> RpcRequestError`, and only
- *    the innermost `RpcRequestError` carries the numeric JSON-RPC code.
- */
-function findRpcErrorCode(exc: unknown): number | undefined {
-  let current: unknown = exc;
-  const seen = new Set<unknown>();
-  while (
-    current !== null &&
-    typeof current === "object" &&
-    !seen.has(current)
-  ) {
-    seen.add(current);
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "number") {
-      return code;
-    }
-    current = (current as { cause?: unknown }).cause;
-  }
-  return undefined;
-}
-
 /** Preserve a revert selector without exposing RPC URLs or encoded arguments. */
 function findRevertSelector(exc: unknown): string | undefined {
   const seen = new Set<object>();
@@ -195,6 +169,7 @@ export const ERR_PAYLOAD_TOO_LARGE = "payload_too_large"; // response/metadata s
 export const ERR_METADATA_INVALID = "metadata_invalid"; // metadata not JSON-serializable (e.g. a bigint) — permanent
 export const ERR_INTERNAL = "internal_error"; // unexpected failure (retryable)
 export const ERR_CHAIN_UNAVAILABLE = "chain_unavailable"; // transient chain/RPC trouble (retryable)
+export const ERR_ALTANA_CALLS_FAILED = "altana_calls_failed"; // terminal relay result for the submitted calls bundle
 export const ERR_TX_PENDING = "tx_pending"; // tx broadcast but unconfirmed (NOT retryable)
 export const ERR_TX_UNVERIFIED = "tx_unverified"; // relay hash not observed (NOT blindly retryable)
 export const ERR_RELAY_REJECTED = "relay_rejected"; // relay refused the submission (retryable only when definite)
@@ -220,6 +195,44 @@ function untrustedRouting(error: string): OpResult {
  * Both carry `tx_hash` for explicit reconciliation.
  */
 export function excErrorFields(exc: unknown): Record<string, unknown> {
+  if (isAltanaSubmitError(exc)) {
+    const callsId =
+      typeof exc.callsId === "string" &&
+      /^0x(?:[0-9a-f]{2})+$/i.test(exc.callsId)
+        ? exc.callsId
+        : undefined;
+    const txHash =
+      typeof exc.txHash === "string" && /^0x[0-9a-f]{64}$/i.test(exc.txHash)
+        ? exc.txHash
+        : undefined;
+    const outcome = callsId || txHash ? exc.outcome : "unverified";
+    const transport = rpcFailureCodes(exc);
+    const code =
+      outcome === "failed"
+        ? ERR_ALTANA_CALLS_FAILED
+        : outcome === "pending"
+          ? ERR_TX_PENDING
+          : ERR_TX_UNVERIFIED;
+    return {
+      error:
+        outcome === "failed"
+          ? "Altana submit failed"
+          : "Altana submit requires reconciliation",
+      error_code: code,
+      retryable: false,
+      ...(transport.status !== undefined
+        ? { http_status: transport.status }
+        : {}),
+      ...(transport.code !== undefined
+        ? { rpc_error_code: transport.code }
+        : {}),
+      ...(callsId ? { calls_id: callsId } : {}),
+      ...(Number.isSafeInteger(exc.statusCode)
+        ? { relay_status_code: exc.statusCode }
+        : {}),
+      ...(txHash ? { tx_hash: txHash } : {}),
+    };
+  }
   if (exc instanceof TransactionPendingError) {
     return {
       error: exc.message,
@@ -275,7 +288,7 @@ export function excErrorFields(exc: unknown): Record<string, unknown> {
   // `Error` instance (often nested in `.cause`), and `callWithRetry`
   // rethrows it unmodified — that is how every real RPC failure actually
   // arrives here.
-  const rpcCode = findRpcErrorCode(exc);
+  const rpcCode = rpcFailureCodes(exc).code;
 
   const lower = message.toLowerCase();
   let fields: Record<string, unknown>;
@@ -360,6 +373,30 @@ export interface ERC8183JobOpsCreateOpts {
    * through the configured Router. Defaults to false.
    */
   allowUnroutedJobs?: boolean;
+}
+
+/** A submit transport error can carry signed request bytes anywhere in the cause chain. */
+function safeSubmitFailure(
+  error: unknown,
+  stage: "prepare" | "submit",
+): Record<string, unknown> {
+  const fields = excErrorFields(error);
+  if (isAltanaSubmitError(error)) return fields;
+  const selector = findRevertSelector(error);
+  const hash = fields.tx_hash;
+  const { status } = rpcFailureCodes(error);
+  return {
+    error: `Job ${stage} failed (${fields.error_code})${selector ? ` (execution reverted: ${selector})` : ""}`,
+    error_code: fields.error_code,
+    retryable: fields.retryable,
+    ...(status !== undefined ? { http_status: status } : {}),
+    ...(Number.isSafeInteger(fields.rpc_error_code)
+      ? { rpc_error_code: fields.rpc_error_code }
+      : {}),
+    ...(typeof hash === "string" && /^0x[0-9a-f]{64}$/i.test(hash)
+      ? { tx_hash: hash }
+      : {}),
+  };
 }
 
 /**
@@ -549,21 +586,17 @@ export class ERC8183JobOps {
    *
    * Non-`file://` URLs (`ipfs://`, `https://`, ...) are passed through
    * unchanged. `file://` (or empty) URLs fall back to the agent's own HTTP
-   * endpoint `{agentUrl}/job/{jobId}/response`. Throws when the fallback is
+   * endpoint `{agentUrl}/job/{jobId}/response`. Returns null when the fallback is
    * needed but `agentUrl` was not configured.
    */
-  private publicDeliverableUrl(jobId: number, storageUrl: string): string {
+  private publicDeliverableUrl(
+    jobId: number,
+    storageUrl: string,
+  ): string | null {
     if (storageUrl && !storageUrl.startsWith("file://")) {
       return storageUrl;
     }
-    if (!this.agentUrl) {
-      throw new Error(
-        "Cannot publish deliverable: storage returned a non-public URL " +
-          "and ERC8183_AGENT_URL is not set. " +
-          "Set ERC8183_AGENT_URL to the agent's public base URL including /erc8183 " +
-          "(e.g. http://localhost:8003/erc8183).",
-      );
-    }
+    if (!this.agentUrl) return null;
     return `${this.agentUrl.replace(/\/+$/, "")}/job/${jobId}/response`;
   }
 
@@ -620,10 +653,11 @@ export class ERC8183JobOps {
         let metaJson: string;
         try {
           metaJson = JSON.stringify(metadata);
-        } catch (error) {
+        } catch {
           return {
             success: false,
-            error: `metadata is not JSON-serializable (e.g. contains a bigint — stringify values first): ${describeError(error)}`,
+            error:
+              "metadata is not JSON-serializable (e.g. contains a bigint — stringify values first)",
             error_code: ERR_METADATA_INVALID,
           };
         }
@@ -661,28 +695,51 @@ export class ERC8183JobOps {
           data,
           `erc8183-job-${jobId}.json`,
         );
-        console.info(`[ERC8183JobOps] Deliverable uploaded: ${storageUrl}`);
+        console.info(`[ERC8183JobOps] Deliverable uploaded for job ${jobId}`);
         this.deliverableUrls.set(jobId, storageUrl);
       }
 
       const publicUrl = this.publicDeliverableUrl(jobId, storageUrl);
-      const result = await client.submit(BigInt(jobId), deliverable, {
-        deliverable_url: publicUrl,
-      });
+      if (!publicUrl)
+        return {
+          success: false,
+          error: "Set ERC8183_AGENT_URL to publish a local deliverable.",
+          error_code: ERR_INTERNAL,
+          retryable: true,
+        };
+      let result: Awaited<ReturnType<ERC8183Client["submit"]>>;
+      try {
+        result = await client.submit(BigInt(jobId), deliverable, {
+          deliverable_url: publicUrl,
+        });
+      } catch (error) {
+        const fields = safeSubmitFailure(error, "submit");
+        console.error(`[ERC8183JobOps] submit(${jobId}) failed`, fields);
+        return {
+          success: false,
+          ...fields,
+          ...(isAltanaSubmitError(error)
+            ? { deliverable, deliverableUrl: publicUrl }
+            : {}),
+        };
+      }
       console.info(
         `[ERC8183JobOps] submit(${jobId}) tx: ${result.transactionHash}`,
       );
       return {
         success: true,
         txHash: result.transactionHash,
+        ...(result.callsId ? { calls_id: result.callsId } : {}),
+        ...(typeof result.statusCode === "number"
+          ? { relay_status_code: result.statusCode }
+          : {}),
         deliverableUrl: publicUrl,
         deliverable,
       };
     } catch (error) {
-      console.error(
-        `[ERC8183JobOps] submit(${jobId}) failed: ${describeError(error)}`,
-      );
-      return { success: false, ...excErrorFields(error) };
+      const fields = safeSubmitFailure(error, "prepare");
+      console.error(`[ERC8183JobOps] prepare submit(${jobId}) failed`, fields);
+      return { success: false, ...fields };
     }
   }
 
